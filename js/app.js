@@ -387,6 +387,8 @@ async function runSync() {
       return metaChain;
     };
     const transcribeStart = performance.now();
+    let modelPhase = 'idle'; // 'idle' | 'loading' | 'ready' (client mode: model download / init)
+    let lastStagePost = 0;
     const progressUI = () => {
       const elapsed = performance.now() - transcribeStart;
       const pct = Math.min(99, Math.round((completedChunks / totalChunksEst) * 100));
@@ -395,14 +397,35 @@ async function runSync() {
         const per = elapsed / completedChunks;
         eta = ` · ETA ${fmtDuration(per * (totalChunksEst - completedChunks))}`;
       }
-      setStage(`Transcribing — ${pct}% (${completedChunks}/${totalChunksEst} chunks)${eta}`);
+      let note = '';
+      if (completedChunks === 0) {
+        if (modelPhase === 'loading') return; // the model-loading progress owns the stage text
+        if (modelPhase === 'ready') note = ' · model loaded — transcribing first chunk…';
+        else note = mode === 'server' ? ' · waiting for the server (first chunk loads the model on the PC)…' : ' · first chunk in progress…';
+      }
+      setStage(`Transcribing — ${pct}% (${completedChunks}/${totalChunksEst} chunks)${eta}${note}`);
       setBar(pct);
       reportJob({ state: 'running', done: completedChunks, total: totalChunksEst, stage: 'Transcribing' });
     };
     const onModelProgress = (info) => {
-      if (info && info.status === 'progress' && info.total && info.loaded < info.total) {
-        const pct = Math.round((100 * info.loaded) / info.total);
-        setStage(`Loading model ${mk} — ${pct}% (${info.file || ''})`);
+      if (!info) return;
+      if (info.status === 'ready') {
+        // worker finished loading/compiling the model and is now transcribing
+        modelPhase = 'ready';
+        progressUI();
+        return;
+      }
+      if (info.status === 'progress' && info.total) {
+        modelPhase = 'loading';
+        const pct = Math.min(100, Math.round((100 * info.loaded) / info.total));
+        setStage(`Loading model ${mk} — ${pct}% (${info.file || ''})${pct >= 100 ? ' · preparing (compiling on GPU/CPU)…' : ''}`);
+        if (Date.now() - lastStagePost > 800) {
+          lastStagePost = Date.now();
+          reportJob({ state: 'running', stage: `Loading model ${mk} — ${pct}%` });
+        }
+      } else if ((info.status === 'initiate' || info.status === 'download') && info.file) {
+        modelPhase = 'loading';
+        setStage(`Loading model ${mk} — ${info.status === 'initiate' ? 'fetching' : 'downloading'} ${info.file}…`);
       }
     };
     saveMeta(true);
@@ -977,7 +1000,8 @@ function renderJobs() {
     if (j.epubName) bits.push(`${j.epubName}${j.audioCount ? ` + ${j.audioCount} audio file${j.audioCount === 1 ? '' : 's'}` : ''}`);
     let sub;
     if (running) {
-      sub = `${j.stage || 'Running'} — ${total ? `${pct}% (${done}/${total} chunks)` : 'starting…'}${j.elapsedMs ? ` · ${fmtDuration(j.elapsedMs)}` : ''}`;
+      const since = j.startedAt ? fmtDuration(Math.max(0, now - j.startedAt)) : '';
+      sub = `${j.stage || 'Running'} — ${total ? `${pct}% (${done}/${total} chunks)` : 'starting…'}${since ? ` · running ${since}` : ''}`;
     } else if (kind === 'done') {
       sub = `Done — ${total || done} chunk${(total || done) === 1 ? '' : 's'}${j.elapsedMs ? ` in ${fmtDuration(j.elapsedMs)}` : ''}`;
     } else if (kind === 'error') {

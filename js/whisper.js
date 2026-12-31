@@ -73,6 +73,7 @@ class TranscribePool {
           this.warm = true;
           this._pump();
         }
+        if (job.onProgress) job.onProgress({ status: 'ready', model: job.modelKey });
       } else if (m.type === 'result') {
         this.jobs.delete(m.id);
         slot.busy = false;

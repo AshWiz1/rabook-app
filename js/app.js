@@ -31,6 +31,7 @@ const state = {
 const PREF_MODE = 'rabook.mode'; // 'client' | 'server'
 const PREF_TIER = 'rabook.tier'; // 'auto' | '1' | '2' | '4' | '6' | '8'
 let serverInfo = null; // /api/health payload when this host can transcribe
+let serverOrigin = false; // true when this page is served by serve.py (any API available)
 let serverPool = null;
 
 const $ = (id) => document.getElementById(id);
@@ -1004,10 +1005,39 @@ function init() {
     });
     applyServerHealth();
     checkServerHealth().then((info) => {
+      serverOrigin = !!(info && (info.app === 'rabook-serve' || info.transcribe || info.download || info.books));
       serverInfo = info && info.transcribe ? info : null;
       applyServerHealth();
+      // static host (e.g. GitHub Pages reader): offer to jump to the PC server for its features
+      const pc = $('pc-connect');
+      if (pc) {
+        pc.hidden = serverOrigin;
+        if (!serverOrigin) {
+          try { const saved = localStorage.getItem('rabook.pcUrl'); if (saved && !$('pc-url').value) $('pc-url').value = saved; } catch { /* ignore */ }
+        }
+      }
     });
   }
+
+  // "Connect to PC server" (shown on static hosts): navigate to the PC's rabook server so
+  // /api/* is same-origin and the server features (transcription, PC library, downloader) work.
+  const pcConnect = () => {
+    const raw = ($('pc-url').value || '').trim();
+    if (!raw) return;
+    let u;
+    try {
+      u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : 'http://' + raw);
+    } catch {
+      setError('Not a valid server address: ' + raw);
+      return;
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') { setError('Server address must be http:// or https://'); return; }
+    if (u.protocol === 'http:' && !u.port) u.port = '48137'; // rabook's default port
+    try { localStorage.setItem('rabook.pcUrl', raw); } catch { /* ignore */ }
+    location.href = u.href;
+  };
+  $('pc-connect-btn').onclick = pcConnect;
+  $('pc-url').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); pcConnect(); } });
 
   // "Download from link" view (audio_downloader.py via serve.py)
   const dlView = initDownloadView({ onBack: () => showView('library') });

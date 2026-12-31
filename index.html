@@ -80,6 +80,15 @@
         <div id="sync-error" class="error-banner" hidden></div>
       </section>
 
+      <section id="pc-connect" class="panel pc-connect" hidden>
+        <div class="pc-row">
+          <label class="inline-label" for="pc-url">PC server</label>
+          <input id="pc-url" class="pc-url" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="100.67.122.97:48137  or  http://localhost:48137" />
+          <button id="pc-connect-btn" class="btn" type="button">Connect</button>
+        </div>
+        <div class="hint">You’re on the static reader (works offline, books stay on this device). To use your PC’s features — server transcription, “On your PC” library and download-from-link — enter your PC’s rabook server address (LAN or Tailscale); the app reloads from there.</div>
+      </section>
+
       <div id="last-summary" class="last-summary" hidden></div>
       <div id="resume-list" class="resume-list" hidden></div>
 

@@ -362,3 +362,11 @@ select {
 /* shared PC library (books synced on this PC, shown on other devices) */
 a.mini-btn { text-decoration: none; }
 .book-card.srv-card { border-style: dashed; }
+
+/* "Connect to PC server" box (shown only on static hosts like the GitHub Pages reader) */
+.pc-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pc-url {
+  flex: 1 1 220px; min-width: 0; font-family: inherit; font-size: 14px; color: var(--text);
+  background: var(--bg-soft); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
+}
+.pc-url:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }

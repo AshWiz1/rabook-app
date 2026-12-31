@@ -1,6 +1,6 @@
 // Minimal offline shell cache for rabook (models & artifacts are cached elsewhere:
 // transformers.js uses the browser Cache API, artifacts live in OPFS/IndexedDB).
-const CACHE = 'rabook-shell-v14';
+const CACHE = 'rabook-shell-v15';
 const SHELL = [
   './',
   './index.html',

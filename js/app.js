@@ -124,6 +124,10 @@ function isLocalHost() {
   return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
 }
 
+function isMobileUA() {
+  try { return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || ''); } catch { return false; }
+}
+
 function urlWorkersOverride() {
   try {
     const q = parseInt(new URLSearchParams(location.search).get('workers') || '', 10);
@@ -1016,8 +1020,26 @@ function init() {
           try { const saved = localStorage.getItem('rabook.pcUrl'); if (saved && !$('pc-url').value) $('pc-url').value = saved; } catch { /* ignore */ }
         }
       }
+      // "Start server on this PC" only on desktop browsers (phones/tablets can't start the PC's server)
+      const sb = $('pc-start-btn');
+      if (sb) sb.hidden = serverOrigin || isMobileUA();
     });
   }
+
+  // "Start server on this PC" (desktop static reader): opens rabook://start, handled by the
+  // per-user launcher installed with sync-web\install-pc-launcher.ps1 — it finds the local
+  // repo, starts sync-web\serve.py hidden on port 48137 and opens http://localhost:48137/.
+  $('pc-start-btn').onclick = () => {
+    const st = $('pc-start-status');
+    st.hidden = false;
+    st.textContent = 'Starting the rabook server on this PC… If the browser asks to open “rabook”, click Open — http://localhost:48137/ opens when the server is ready.';
+    const a = document.createElement('a');
+    a.href = 'rabook://start';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
 
   // "Connect to PC server" (shown on static hosts): navigate to the PC's rabook server so
   // /api/* is same-origin and the server features (transcription, PC library, downloader) work.

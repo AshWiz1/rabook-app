@@ -85,7 +85,9 @@
           <label class="inline-label" for="pc-url">PC server</label>
           <input id="pc-url" class="pc-url" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="100.67.122.97:48137  or  http://localhost:48137" />
           <button id="pc-connect-btn" class="btn" type="button">Connect</button>
+          <button id="pc-start-btn" class="btn primary" type="button" hidden title="Starts the rabook server from the local repository on this PC">▶ Start server on this PC</button>
         </div>
+        <div id="pc-start-status" class="hint" hidden></div>
         <div class="hint">You’re on the static reader (works offline, books stay on this device). To use your PC’s features — server transcription, “On your PC” library and download-from-link — enter your PC’s rabook server address (LAN or Tailscale); the app reloads from there.</div>
       </section>
 

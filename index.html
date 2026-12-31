@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#12100e" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>rabook — sync an audiobook with an EPUB</title>
+  <link rel="icon" type="image/svg+xml" href="./icons/favicon.svg" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-view="library">
+  <div id="app">
+    <!-- ======== LIBRARY VIEW ======== -->
+    <section id="library-view" class="library">
+      <header class="lib-head">
+        <div>
+          <h1>ra<span class="brand-dot">book</span></h1>
+          <div class="lib-sub">EPUB + audiobook in, word-synced reading out — in this browser, or offloaded to your PC's server for phones &amp; weak devices</div>
+        </div>
+        <button class="btn ghost lib-head-btn" id="open-dl" type="button" title="Scan a web page and download its audio files">⇣ Download from link</button>
+      </header>
+
+      <section id="create-panel" class="panel">
+        <div id="drop-zone" class="drop-zone">
+          <div class="dz-icon" aria-hidden="true">♪</div>
+          <div class="dz-title">Drop <b>1 EPUB</b> + audio files here</div>
+          <div class="dz-sub">mp3 · m4a · m4b · wav · flac — <b>any order</b>. The app figures out the right sequence by matching each file's speech to the text.</div>
+          <div class="dz-buttons">
+            <label class="btn" id="pick-epub" for="epub-input" role="button" tabindex="0">Choose EPUB…</label>
+            <label class="btn" id="pick-audio" for="audio-input" role="button" tabindex="0">Add audio files…</label>
+            <label class="btn ghost" id="pick-rabook" for="import-rabook-input" role="button" tabindex="0">Import .rabook…</label>
+          </div>
+          <!-- visually hidden (NOT display:none): Android browsers only open the
+               picker reliably for inputs that stay rendered -->
+          <input id="epub-input" class="file-hidden" type="file" accept=".epub,application/epub+zip" />
+          <input id="audio-input" class="file-hidden" type="file" multiple accept="audio/*,.mp3,.m4a,.m4b,.wav,.flac,.ogg,.oga,.opus,.aac,.webm,.mp4" />
+          <input id="import-rabook-input" class="file-hidden" type="file" accept=".rabook,.zip" />
+        </div>
+        <div id="file-chips" class="file-chips"></div>
+        <div class="create-row">
+          <label class="inline-label" for="model-select">Transcription model</label>
+          <select id="model-select" class="model-select">
+            <option value="tiny.en">tiny.en — fastest</option>
+            <option value="base.en" selected>base.en — balanced</option>
+            <option value="small.en">small.en — best, slow on CPU</option>
+          </select>
+        </div>
+        <div class="create-row">
+          <label class="inline-label" for="mode-select">Run on</label>
+          <select id="mode-select" class="model-select" title="Where Whisper runs">
+            <option value="client" selected>This device (browser)</option>
+            <option value="server" disabled>Server — checking…</option>
+          </select>
+          <label class="inline-label" for="tier-select">Parallelism</label>
+          <select id="tier-select" class="model-select" title="How many chunks are transcribed at once">
+            <option value="auto" selected>Auto (device default)</option>
+            <option value="1">1 — lowest load</option>
+            <option value="2">2 — light</option>
+            <option value="4">4 — balanced</option>
+            <option value="6">6 — fast</option>
+            <option value="8">8 — very fast</option>
+            <option value="10">10 — high</option>
+            <option value="12">12 — heavy</option>
+            <option value="16">16 — extreme</option>
+          </select>
+          <button id="start-btn" class="btn primary" type="button" disabled>Start sync</button>
+        </div>
+        <div class="hint" id="device-note"></div>
+        <div id="sync-progress" class="sync-progress" hidden>
+          <div class="sync-row">
+            <span id="sync-stage" class="sync-stage">Starting…</span>
+            <span id="elapsed" class="elapsed">0s</span>
+          </div>
+          <div id="sync-bar" class="bar indet"><i id="sync-bar-fill"></i></div>
+        </div>
+        <div id="sync-error" class="error-banner" hidden></div>
+      </section>
+
+      <div id="last-summary" class="last-summary" hidden></div>
+      <div id="resume-list" class="resume-list" hidden></div>
+
+      <section class="library-section" id="server-section" hidden>
+        <div class="lib-sec-head">
+          <h2>On your PC</h2>
+          <span class="hint">synced books shared by this rabook server — download to this device to read &amp; listen here</span>
+        </div>
+        <div id="server-list" class="book-list"></div>
+      </section>
+
+      <section class="library-section">
+        <div class="lib-sec-head">
+          <h2>Your synced books</h2>
+          <span class="hint" id="storage-note"></span>
+        </div>
+        <div id="library-empty" class="empty">Nothing here yet. Drop an EPUB and its audio above to create your first synced book.</div>
+        <div id="library-list" class="book-list"></div>
+      </section>
+    </section>
+
+    <!-- ======== DOWNLOAD VIEW (web page → audio files; backend = audio_downloader.py via serve.py) ======== -->
+    <section id="download-view" class="library" hidden>
+      <header class="lib-head">
+        <div>
+          <h1>Download from a link</h1>
+          <div class="lib-sub">Paste a web page address — rabook scans it for &lt;audio&gt; files (and linked pages on the same site) and saves them into a new folder named after the page.</div>
+        </div>
+        <button class="btn ghost lib-head-btn" id="dl-back" type="button">← Back to library</button>
+      </header>
+      <section class="panel">
+        <div class="dl-form">
+          <label class="inline-label" for="dl-url">Page URL</label>
+          <input id="dl-url" class="dl-input" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://example.com/episode-or-series" />
+          <div class="dl-opts">
+            <label class="dl-check"><input type="checkbox" id="dl-follow" /> Follow links to other pages on the same site</label>
+            <span class="dl-maxpages"><label class="inline-label" for="dl-maxpages">max pages</label>
+              <input id="dl-maxpages" class="dl-num" type="number" min="1" max="50" value="25" /></span>
+          </div>
+          <div class="dl-row">
+            <button id="dl-scan" class="btn" type="button">Scan page</button>
+            <span id="dl-avail" class="hint"></span>
+          </div>
+        </div>
+        <div id="dl-error" class="error-banner" hidden></div>
+
+        <div id="dl-scanned" hidden>
+          <div id="dl-pages" class="dl-pages"></div>
+          <div class="dl-row dl-folder-row">
+            <label class="inline-label" for="dl-folder">Folder name</label>
+            <input id="dl-folder" class="dl-input dl-folder" type="text" maxlength="80" />
+          </div>
+          <div id="dl-list" class="dl-list"></div>
+          <div id="dl-dest" class="dl-dest"></div>
+          <div class="dl-row">
+            <button id="dl-start" class="btn primary" type="button">Download</button>
+            <button id="dl-clear" class="btn ghost" type="button">Clear</button>
+          </div>
+        </div>
+
+        <div id="dl-progress" class="sync-progress" hidden>
+          <div class="sync-row">
+            <span id="dl-stage" class="sync-stage">Starting…</span>
+            <span id="dl-count" class="elapsed"></span>
+          </div>
+          <div class="bar indet" id="dl-bar"><i id="dl-bar-fill"></i></div>
+        </div>
+        <div id="dl-done" class="last-summary" hidden></div>
+        <div class="hint">Only download media you are allowed to save. Audio loaded by JavaScript (<code>blob:</code>), DRM streams and HLS/DASH playlists are not supported.</div>
+      </section>
+    </section>
+
+    <!-- ======== PLAYER VIEW (filled by js/player.js) ======== -->
+    <section id="player-root" class="player-root" hidden></section>
+  </div>
+
+  <script src="./vendor/jszip.min.js"></script>
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

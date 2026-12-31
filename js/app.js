@@ -33,6 +33,9 @@ const PREF_TIER = 'rabook.tier'; // 'auto' | '1' | '2' | '4' | '6' | '8'
 let serverInfo = null; // /api/health payload when this host can transcribe
 let serverOrigin = false; // true when this page is served by serve.py (any API available)
 let serverPool = null;
+let localJobs = []; // sync jobs started in this tab (mirrored to the server when available)
+let serverJobs = []; // jobs reported to /api/jobs by any device
+let myJobReport = null; // report object of the currently running sync job
 
 const $ = (id) => document.getElementById(id);
 
@@ -351,6 +354,14 @@ async function runSync() {
       total: totalChunksEst,
       done: 0,
     };
+    // cross-device job tracking: report to serve.py (/api/jobs) + local UI mirror
+    myJobReport = {
+      id: jobKey, state: 'running', device: deviceLabel(), deviceId: deviceId(), mode,
+      epubName: state.epubFile.name, audioCount: state.audioFiles.length,
+      model: mk, lang, title: parsed.title, total: totalChunksEst, done: 0,
+      stage: 'Transcribing', startedAt: Date.now(),
+    };
+    reportJob({});
     let completedChunks = 0;
     let resumedChunks = 0;
     let abortErr = null;
@@ -386,6 +397,7 @@ async function runSync() {
       }
       setStage(`Transcribing — ${pct}% (${completedChunks}/${totalChunksEst} chunks)${eta}`);
       setBar(pct);
+      reportJob({ state: 'running', done: completedChunks, total: totalChunksEst, stage: 'Transcribing' });
     };
     const onModelProgress = (info) => {
       if (info && info.status === 'progress' && info.total && info.loaded < info.total) {
@@ -479,6 +491,7 @@ async function runSync() {
     };
 
     // ---- figure out the order of the audio files by their content ----
+    reportJob({ state: 'running', stage: 'Ordering' });
     setStage('Ordering audio files by content');
     setBar(null);
     const index = buildNgramIndex(srcNorm, 4, 12);
@@ -516,6 +529,7 @@ async function runSync() {
     const totalMs = offset;
 
     // ---- align ASR tokens to the EPUB text ----
+    reportJob({ state: 'running', stage: 'Aligning' });
     setStage('Aligning words to the text');
     await new Promise((r) => setTimeout(r, 20));
     const mapping = alignMapping(asrAll.map((x) => x.t), srcNorm);
@@ -601,11 +615,16 @@ async function runSync() {
       },
     };
 
+    reportJob({ state: 'running', stage: 'Saving' });
     setStage('Saving artifact on this device');
     setBar(90);
     const audioForArtifact = matched.map((inf, k) => ({ name: audioEntries[k].name, data: inf.file }));
     const meta = await saveArtifact({ book, sync, audioFiles: audioForArtifact, cover: parsed.cover });
     window.__lastBuild = { book, sync, meta };
+    reportJob({
+      state: 'done', stage: 'Done', done: totalChunksEst, title: book.title, bookId: meta.id,
+      elapsedMs: Math.round(performance.now() - transcribeStart),
+    });
     await deleteJob(jobKey).catch(() => {});
 
     // publish to the shared PC library (only when this page is served by serve.py);
@@ -636,12 +655,14 @@ async function runSync() {
     console.error(e);
     setError(e && e.message ? e.message : String(e));
     setStage('Failed');
+    reportJob({ state: 'error', stage: 'Failed', error: e && e.message ? e.message : String(e) });
   } finally {
     clearInterval(timer);
     state.running = false;
     // Free the worker pool's model copies / WebGPU buffers as soon as the job ends
     // (success or failure) — idle workers otherwise pin ~1-1.5 GB VRAM each.
     releasePool();
+    myJobReport = null;
     ['model-select', 'mode-select', 'tier-select'].forEach((id) => { const el = $(id); if (el) el.disabled = false; });
     renderFileChips();
   }
@@ -685,6 +706,7 @@ async function refreshLibrary() {
   await refreshServerBooks(items);
   await refreshResumeList();
   renderFileChips();
+  refreshJobs();
 }
 
 // ---------------- shared PC library (serve.py /api/books) ----------------
@@ -805,6 +827,188 @@ async function deleteServerBook(id) {
     setError('Could not remove from PC library: ' + (e && e.message ? e.message : e));
   }
   await refreshLibrary();
+}
+
+// ---------------- sync job tracker (all devices, survives app close/reopen) ----------------
+
+function deviceId() {
+  try {
+    let id = localStorage.getItem('rabook.deviceId');
+    if (!id) {
+      id = 'd' + Math.random().toString(16).slice(2, 10);
+      localStorage.setItem('rabook.deviceId', id);
+    }
+    return id;
+  } catch {
+    return 'd0';
+  }
+}
+
+function deviceLabel() {
+  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+  let os = 'PC';
+  if (/Android/i.test(ua)) os = 'Android device';
+  else if (/iPhone|iPad|iPod/i.test(ua)) os = 'iPhone/iPad';
+  else if (/Windows/i.test(ua)) os = 'Windows PC';
+  else if (/Mac OS X|Macintosh/i.test(ua)) os = 'Mac';
+  else if (/Linux/i.test(ua)) os = 'Linux PC';
+  let br = '';
+  if (/Edg\//i.test(ua)) br = 'Edge';
+  else if (/OPR\//i.test(ua)) br = 'Opera';
+  else if (/Chrome\//i.test(ua)) br = 'Chrome';
+  else if (/Firefox\//i.test(ua)) br = 'Firefox';
+  else if (/Safari\//i.test(ua)) br = 'Safari';
+  return br ? `${os} · ${br}` : os;
+}
+
+/** Local job list persisted in localStorage — shown even on static hosts / after reopening the app. */
+function loadLocalJobs() {
+  try {
+    const raw = localStorage.getItem('rabook.localJobs');
+    const arr = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(arr)) return [];
+    const out = arr
+      .filter((j) => j && j.id)
+      .map((j) => (j.state === 'running'
+        ? { ...j, state: 'stopped', stage: 'Stopped', finishedAt: j.finishedAt || j.updatedAt || Date.now() }
+        : j));
+    return out.slice(-20);
+  } catch {
+    return [];
+  }
+}
+
+function persistLocalJobs() {
+  try { localStorage.setItem('rabook.localJobs', JSON.stringify(localJobs.slice(-20))); } catch { /* ignore */ }
+}
+
+/** Publish the running job's state to the UI and (when served by serve.py) to /api/jobs. */
+function reportJob(patch) {
+  if (!myJobReport) return;
+  if (patch) Object.assign(myJobReport, patch);
+  myJobReport.updatedAt = Date.now();
+  const copy = { ...myJobReport };
+  const idx = localJobs.findIndex((j) => j.id === copy.id);
+  if (idx >= 0) localJobs[idx] = copy;
+  else localJobs.push(copy);
+  if (localJobs.length > 20) localJobs = localJobs.slice(-20);
+  persistLocalJobs();
+  renderJobs();
+  if (serverOrigin) {
+    fetch('/api/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(copy),
+    }).catch(() => {});
+  }
+}
+
+async function refreshJobs() {
+  if (serverOrigin) {
+    try {
+      const r = await fetch('/api/jobs', { cache: 'no-store' });
+      if (r.ok) {
+        const j = await r.json();
+        if (j && j.ok && Array.isArray(j.jobs)) serverJobs = j.jobs;
+      }
+    } catch { /* ignore */ }
+  }
+  renderJobs();
+}
+
+function fmtAgo(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 3) return 'just now';
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
+}
+
+function renderJobs() {
+  const sec = $('jobs-section');
+  const list = $('jobs-list');
+  const note = $('jobs-note');
+  if (!sec || !list) return;
+  const map = new Map();
+  for (const j of localJobs) if (j && j.id) map.set(j.id, j);
+  // merge server copies; for the same job keep whichever report is newer (local "done" must not
+  // be overwritten by a slightly older "running" snapshot from the last poll)
+  for (const j of serverJobs) {
+    if (!j || !j.id) continue;
+    const cur = map.get(j.id);
+    map.set(j.id, !cur || (j.updatedAt || 0) > (cur.updatedAt || 0) ? j : cur);
+  }
+  const jobs = [...map.values()];
+  jobs.sort((a, b) => {
+    const ra = a.state === 'running' ? 0 : 1;
+    const rb = b.state === 'running' ? 0 : 1;
+    if (ra !== rb) return ra - rb;
+    return (b.finishedAt || b.startedAt || 0) - (a.finishedAt || a.startedAt || 0);
+  });
+  const shown = jobs.slice(0, 12);
+  if (!shown.length) {
+    sec.hidden = true;
+    list.innerHTML = '';
+    return;
+  }
+  sec.hidden = false;
+  if (note) {
+    note.textContent = serverOrigin
+      ? 'all devices using this server · kept after closing the app'
+      : 'this device only (static reader) · kept after closing the app';
+  }
+  const now = Date.now();
+  const me = deviceId();
+  list.innerHTML = shown.map((j) => {
+    const total = j.total || 0;
+    const done = j.done || 0;
+    const running = j.state === 'running';
+    const pct = j.state === 'done' ? 100 : (total ? Math.min(99, Math.round((done / total) * 100)) : 0);
+    const kind = j.state === 'error' ? 'error'
+      : (j.state === 'done' || j.state === 'stale' || j.state === 'stopped') ? j.state : 'running';
+    const badgeTxt = kind === 'error' ? 'failed' : kind;
+    const title = j.title || j.epubName || j.id;
+    const own = !!(j.deviceId && j.deviceId === me);
+    const bits = [j.mode === 'server' ? 'Server (this PC)' : 'This device'];
+    if (j.model) bits.push(j.model);
+    if (j.epubName) bits.push(`${j.epubName}${j.audioCount ? ` + ${j.audioCount} audio file${j.audioCount === 1 ? '' : 's'}` : ''}`);
+    let sub;
+    if (running) {
+      sub = `${j.stage || 'Running'} — ${total ? `${pct}% (${done}/${total} chunks)` : 'starting…'}${j.elapsedMs ? ` · ${fmtDuration(j.elapsedMs)}` : ''}`;
+    } else if (kind === 'done') {
+      sub = `Done — ${total || done} chunk${(total || done) === 1 ? '' : 's'}${j.elapsedMs ? ` in ${fmtDuration(j.elapsedMs)}` : ''}`;
+    } else if (kind === 'error') {
+      sub = `Failed: ${j.error || 'unknown error'}`;
+    } else if (kind === 'stopped') {
+      sub = `Stopped when the app closed — ${done}/${total || '?'} chunks done. Drop the same EPUB + audio files and press Start sync to resume.`;
+    } else {
+      sub = `No update for a while — device likely closed — ${done}/${total || '?'} chunks done. Drop the same files and press Start sync to resume.`;
+    }
+    const ago = fmtAgo(now - (j.finishedAt || j.updatedAt || j.startedAt || now));
+    return `<div class="job-card ${running ? 'running' : kind}${own ? ' own' : ''}" data-jid="${escapeHtml(j.id)}">
+      <div class="job-head">
+        <span class="job-badge ${kind}">${badgeTxt}</span>
+        <span class="job-title">${escapeHtml(title)}</span>
+        <span class="job-device">${escapeHtml(j.device || 'unknown device')}${own ? ' · this device' : ''}</span>
+        ${running ? '' : '<button class="mini-btn" data-job-x title="Dismiss" aria-label="Dismiss">✕</button>'}
+      </div>
+      <div class="job-meta">${escapeHtml(bits.join(' · '))}</div>
+      <div class="bar${running && !total ? ' indet' : ''}"><i style="width:${pct}%"></i></div>
+      <div class="job-sub"><span>${escapeHtml(sub)}</span><span class="job-ago">${escapeHtml(ago)}</span></div>
+    </div>`;
+  }).join('');
+}
+
+async function dismissJob(id) {
+  localJobs = localJobs.filter((j) => j.id !== id);
+  persistLocalJobs();
+  if (serverOrigin) {
+    try { await fetch(`/api/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }); } catch { /* ignore */ }
+  }
+  await refreshJobs();
 }
 
 async function refreshResumeList() {
@@ -1023,8 +1227,31 @@ function init() {
       // "Start server on this PC" only on desktop browsers (phones/tablets can't start the PC's server)
       const sb = $('pc-start-btn');
       if (sb) sb.hidden = serverOrigin || isMobileUA();
+      refreshJobs();
     });
   }
+
+  // sync jobs panel: dismiss finished jobs + poll /api/jobs while the library is visible
+  localJobs = loadLocalJobs();
+  $('jobs-list').addEventListener('click', (e) => {
+    const btn = e.target instanceof Element ? e.target.closest('[data-job-x]') : null;
+    if (!btn) return;
+    const card = btn.closest('.job-card');
+    if (card) dismissJob(card.getAttribute('data-jid'));
+  });
+  refreshJobs();
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && document.body.dataset.view === 'library') refreshJobs();
+  }, 2500);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshJobs(); });
+  window.addEventListener('pagehide', () => {
+    if (myJobReport && myJobReport.state === 'running') {
+      const stopped = { ...myJobReport, state: 'stopped', stage: 'Stopped', updatedAt: Date.now() };
+      if (serverOrigin) {
+        try { navigator.sendBeacon('/api/jobs', new Blob([JSON.stringify(stopped)], { type: 'application/json' })); } catch { /* ignore */ }
+      }
+    }
+  });
 
   // "Start server on this PC" (desktop static reader): opens rabook://start, handled by the
   // per-user launcher installed with sync-web\install-pc-launcher.ps1 — it finds the local

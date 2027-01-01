@@ -1015,7 +1015,7 @@ function renderJobs() {
     const badgeTxt = kind === 'error' ? 'failed' : kind;
     const title = j.title || j.epubName || j.id;
     const own = !!(j.deviceId && j.deviceId === me);
-    const bits = [j.mode === 'server' ? 'Server (this PC)' : 'This device'];
+    const bits = [j.mode === 'tts' ? 'TTS narration (PC)' : (j.mode === 'server' ? 'Server (this PC)' : 'This device')];
     if (j.model) bits.push(j.model);
     if (j.epubName) bits.push(`${j.epubName}${j.audioCount ? ` + ${j.audioCount} audio file${j.audioCount === 1 ? '' : 's'}` : ''}`);
     let sub;
@@ -1203,6 +1203,117 @@ async function runEpubReader() {
   }
 }
 
+// ---------------- EPUB → narrated book (server TTS): EPUB -> Kokoro narration -> .rabook ----------------
+// Hands just the EPUB to serve.py (/api/tts-rabook?voice=…): the PC narrates every chapter with
+// Kokoro TTS (native word timings), builds a synced .rabook with audio, stores it in the PC
+// library and the app downloads/imports it when the job finishes. The job keeps running on the
+// PC if this page is closed (visible in Sync jobs and under "On your PC" when done).
+
+function runReaderButton() {
+  const caps = serverCaps || {};
+  const ttsOn = !!(caps.tts && Array.isArray(caps.tts_voices) && caps.tts_voices.length);
+  if (ttsOn) return runTtsNarration();
+  return runEpubReader(); // text-only fallback when TTS libs aren't installed on the server
+}
+
+async function runTtsNarration() {
+  if (state.running) return;
+  const file = state.epubFile;
+  if (!file) return;
+  const vSel = $('tts-voice');
+  const voice = (vSel && vSel.value) || 'af_heart';
+  setError('');
+  state.running = true;
+  renderFileChips();
+  const t0 = performance.now();
+  const timer = setInterval(() => {
+    const el = $('elapsed');
+    if (el) el.textContent = Math.round((performance.now() - t0) / 1000) + 's';
+  }, 250);
+  $('sync-progress').hidden = false;
+  setStage('Uploading EPUB to your PC');
+  setBar(null);
+  setSummary(`Uploading “${file.name}” for narration (Kokoro voice: ${voice})…`, false);
+  try {
+    const r = await fetch(`/api/tts-rabook?voice=${encodeURIComponent(voice)}&name=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/epub+zip' },
+      body: file,
+    });
+    let j = null;
+    try { j = await r.json(); } catch { /* ignore */ }
+    if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || `HTTP ${r.status}`);
+    const info = {
+      jobId: j.jobId, title: j.title, chapters: j.chapters, voice: j.voice || voice,
+      state: 'running', done: 0, total: 0,
+    };
+    window.__lastTtsInfo = info;
+    setSummary(`Narrating “${j.title}” on your PC with Kokoro (${voice}) — ${j.chapters} chapters. This keeps running on the PC even if you leave this page: watch it in Sync jobs, or find it under “On your PC” when it’s done.`, false);
+    refreshJobs();
+    let fails = 0;
+    let lastDone = -1;
+    for (;;) {
+      await new Promise((res) => setTimeout(res, 1200));
+      let job = null;
+      try {
+        const pr = await fetch(`/api/tts-rabook/${encodeURIComponent(j.jobId)}`, { cache: 'no-store' });
+        let pj = null;
+        try { pj = await pr.json(); } catch { /* ignore */ }
+        if (!pr.ok || !pj || !pj.ok) throw new Error((pj && pj.error) || `HTTP ${pr.status}`);
+        job = pj.job || {};
+        fails = 0;
+      } catch (e) {
+        fails += 1;
+        if (fails >= 6) throw new Error('lost contact with the PC server (' + (e && e.message ? e.message : e) + ')');
+        continue;
+      }
+      info.state = job.state;
+      info.done = job.done || 0;
+      info.total = job.total || 0;
+      if (job.bookId) info.bookId = job.bookId;
+      if (job.state === 'done') break;
+      if (job.state === 'error') throw new Error(job.error || 'narration failed on the PC');
+      const total = job.total || 0;
+      const done = job.done || 0;
+      if (job.state === 'queued' || !total) {
+        setStage(`${job.stage || 'Preparing'}${job.message ? ' — ' + job.message : ''}`.trim());
+        setBar(null);
+      } else {
+        const pct = Math.min(99, Math.round((done / total) * 100));
+        setBar(pct);
+        setStage(`${job.stage || 'Narrating'} — ${job.message || 'working'} (${done}/${total} chunks, ${pct}%)`.replace(/\s+/g, ' '));
+      }
+      if (done !== lastDone) { lastDone = done; refreshJobs(); }
+    }
+    info.state = 'done';
+    setStage('Saving narrated book');
+    setBar(100);
+    if (!info.bookId) throw new Error('the narration finished but no book was stored on the PC');
+    const br = await fetch(`/api/books/${encodeURIComponent(info.bookId)}/rabook`);
+    if (!br.ok) throw new Error(`could not download the narrated book from the PC (HTTP ${br.status})`);
+    const blob = await br.blob();
+    const meta = await importArtifactBlob(blob, { keepId: true });
+    info.id = meta.id;
+    info.audioCount = (meta.audio_names || []).length;
+    info.durationMs = meta.duration_ms;
+    setSummary(`Narration ready: “${meta.title}” — ${meta.chapter_count} chapters narrated by Kokoro (${voice}), ${fmtTime(meta.duration_ms || 0)} of audio. Narrated .rabook saved on this device and in the PC library.`);
+    clearFiles();
+    await refreshLibrary();
+    await openBook(meta.id);
+  } catch (e) {
+    console.error(e);
+    setError('Could not narrate the EPUB: ' + (e && e.message ? e.message : e));
+    setStage('Failed');
+    setSummary('');
+  } finally {
+    clearInterval(timer);
+    const el = $('elapsed');
+    if (el) el.textContent = '';
+    state.running = false;
+    renderFileChips();
+  }
+}
+
 // ---------------- wiring ----------------
 
 function init() {
@@ -1229,7 +1340,9 @@ function init() {
     });
   }
   $('start-btn').onclick = runSync;
-  $('reader-btn').onclick = runEpubReader;
+  $('reader-btn').onclick = runReaderButton;
+  const ttsVoiceSel = $('tts-voice');
+  if (ttsVoiceSel) ttsVoiceSel.addEventListener('change', () => { try { localStorage.setItem('rabook.ttsVoice', ttsVoiceSel.value); } catch { /* ignore */ } });
 
   $('file-chips').addEventListener('click', (e) => {
     const btn = e.target instanceof Element ? e.target.closest('[data-rm]') : null;
@@ -1321,9 +1434,29 @@ function init() {
       serverOrigin = !!(info && (info.app === 'rabook-serve' || info.transcribe || info.download || info.books || info.epub_reader));
       serverInfo = info && info.transcribe ? info : null;
       applyServerHealth();
-      // "EPUB → reader" is a server feature (serve.py /api/epub-to-rabook); hidden on static hosts
+      // "EPUB → narrated book" (Kokoro TTS on the PC: /api/tts-rabook) with "EPUB → reader" as the
+      // text-only fallback (/api/epub-to-rabook) when TTS libs aren't installed — hidden on static hosts
+      const ttsVoices = (serverCaps && serverCaps.tts && Array.isArray(serverCaps.tts_voices)) ? serverCaps.tts_voices : [];
+      const ttsOn = ttsVoices.length > 0;
+      const ttsRow = $('tts-row');
+      if (ttsRow) ttsRow.hidden = !ttsOn;
+      const vSel = $('tts-voice');
+      if (vSel && ttsOn) {
+        const cur = vSel.value;
+        vSel.innerHTML = ttsVoices.map((v) => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.label || v.id)}</option>`).join('');
+        let savedV = '';
+        try { savedV = localStorage.getItem('rabook.ttsVoice') || ''; } catch { /* ignore */ }
+        if (savedV && ttsVoices.some((v) => v.id === savedV)) vSel.value = savedV;
+        else if (cur && ttsVoices.some((v) => v.id === cur)) vSel.value = cur;
+      }
       const rb = $('reader-btn');
-      if (rb) rb.hidden = !(serverCaps && serverCaps.epub_reader);
+      if (rb) {
+        rb.hidden = !(serverCaps && (serverCaps.epub_reader || ttsOn));
+        rb.textContent = ttsOn ? 'EPUB → narrated book' : 'EPUB → reader';
+        rb.title = ttsOn
+          ? 'No audio needed: your PC narrates just the EPUB with Kokoro TTS and builds a synced .rabook with audio + word highlighting — saved on this device and in the PC library'
+          : 'No audio needed: your PC turns just the EPUB into a text-only .rabook reader (saved on this device and in the PC library) — server feature';
+      }
       renderFileChips();
       // static host (e.g. GitHub Pages reader): offer to jump to the PC server for its features
       const pc = $('pc-connect');

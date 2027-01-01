@@ -268,6 +268,11 @@ function fmtDuration(ms) {
   const h = Math.floor(m / 60);
   return `${h}h ${m % 60}m`;
 }
+// ETA for a running job from its chunk rate so far (empty until it has done some work)
+function etaText(done, total, elapsedMs) {
+  if (!(done > 0) || !(total > done) || !(elapsedMs > 0)) return '';
+  return `ETA ${fmtDuration((elapsedMs / done) * (total - done))}`;
+}
 
 function fmtSize(n) {
   let v = Number(n) || 0;
@@ -1020,8 +1025,10 @@ function renderJobs() {
     if (j.epubName) bits.push(`${j.epubName}${j.audioCount ? ` + ${j.audioCount} audio file${j.audioCount === 1 ? '' : 's'}` : ''}`);
     let sub;
     if (running) {
-      const since = j.startedAt ? fmtDuration(Math.max(0, now - j.startedAt)) : '';
-      sub = `${j.stage || 'Running'} — ${total ? `${pct}% (${done}/${total} chunks)` : 'starting…'}${since ? ` · running ${since}` : ''}`;
+      const elapsed = j.startedAt ? Math.max(0, now - j.startedAt) : 0;
+      const since = j.startedAt ? fmtDuration(elapsed) : '';
+      const eta = total ? etaText(done, total, elapsed) : '';
+      sub = `${j.stage || 'Running'} — ${total ? `${pct}% (${done}/${total} chunks)` : 'starting…'}${eta ? ` · ${eta}` : ''}${since ? ` · running ${since}` : ''}`;
     } else if (kind === 'done') {
       sub = `Done — ${total || done} chunk${(total || done) === 1 ? '' : 's'}${j.elapsedMs ? ` in ${fmtDuration(j.elapsedMs)}` : ''}`;
     } else if (kind === 'error') {
@@ -1281,7 +1288,9 @@ async function runTtsNarration() {
       } else {
         const pct = Math.min(99, Math.round((done / total) * 100));
         setBar(pct);
-        setStage(`${job.stage || 'Narrating'} — ${job.message || 'working'} (${done}/${total} chunks, ${pct}%)`.replace(/\s+/g, ' '));
+        const elapsed = job.elapsedMs || (job.startedAt ? Date.now() - job.startedAt : 0);
+        const eta = etaText(done, total, elapsed);
+        setStage(`${job.stage || 'Narrating'} — ${job.message || 'working'} (${done}/${total} chunks, ${pct}%${eta ? ', ' + eta : ''})`.replace(/\s+/g, ' '));
       }
       if (done !== lastDone) { lastDone = done; refreshJobs(); }
     }

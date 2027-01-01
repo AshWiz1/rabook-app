@@ -6,9 +6,12 @@
 //                        chapters:[{idx, start_ms, end_ms}], words:[{w, s, e, c, b, o}] }
 //   audio/<file>       original audio files, in discovered order
 //   cover.<ext>        optional
+//   annotations.json   optional — reader highlights + personal notes (see annotations.js)
 //
-// Storage: OPFS directory  rabooks/<id>/{meta.json, book.json, sync.json, cover.*, audio/*}
+// Storage: OPFS directory  rabooks/<id>/{meta.json, book.json, sync.json, cover.*, annotations.json, audio/*}
 //          (falls back to an IndexedDB blob store when OPFS is unavailable).
+
+import { ANNOTATIONS_FILE, emptyAnnotations, normalizeAnnotations } from './annotations.js';
 
 const DB_NAME = 'rabook';
 const STORE = 'artifacts';
@@ -118,6 +121,7 @@ export function buildMeta(book, sync) {
     title: book.title,
     author: book.author || '',
     language: book.language || 'en',
+    kind: book.kind || 'synced',
     chapter_count: (book.chapters || []).length,
     duration_ms: sync.duration_ms || 0,
     total_words: words.length,
@@ -131,13 +135,28 @@ export function buildMeta(book, sync) {
 
 // ---------------- zip (de)serialization ----------------
 
-export async function buildArtifactZip({ book, sync, audioFiles, cover }) {
+export async function buildArtifactZip({ book, sync, audioFiles, cover, annotations }) {
   if (typeof JSZip === 'undefined') throw new Error('JSZip not loaded');
   const zip = new JSZip();
   zip.file('book.json', JSON.stringify(book));
   zip.file('sync.json', JSON.stringify(sync));
+  const ann = annotations && Array.isArray(annotations.highlights) ? annotations : null;
+  if (ann && ann.highlights.length) zip.file(ANNOTATIONS_FILE, JSON.stringify(ann));
   if (cover && cover.bytes) zip.file(cover.name, cover.bytes);
   for (const af of audioFiles) zip.file(af.name, af.data, { compression: 'STORE' });
+  return await zip.generateAsync({ type: 'blob' });
+}
+
+// Rewrite book.json / sync.json / annotations.json inside an existing artifact zip without
+// touching the audio entries (JSZip reuses their stored bytes, so this stays cheap).
+async function rebuildZipWith(blob, { book, sync, annotations }) {
+  const zip = await JSZip.loadAsync(blob);
+  if (book) zip.file('book.json', JSON.stringify(book));
+  if (sync) zip.file('sync.json', JSON.stringify(sync));
+  if (annotations) {
+    if (annotations.highlights && annotations.highlights.length) zip.file(ANNOTATIONS_FILE, JSON.stringify(annotations));
+    else zip.remove(ANNOTATIONS_FILE);
+  }
   return await zip.generateAsync({ type: 'blob' });
 }
 
@@ -204,6 +223,10 @@ export async function loadArtifact(id) {
     if (meta.cover_name) {
       try { coverBlob = await readOpfsFile(dir, meta.cover_name); } catch { /* ignore */ }
     }
+    let annotations = emptyAnnotations();
+    try {
+      annotations = normalizeAnnotations(JSON.parse(await (await readOpfsFile(dir, ANNOTATIONS_FILE)).text()));
+    } catch { /* no highlights yet (or older artifact) */ }
     const adir = await dir.getDirectoryHandle('audio');
     const audioFiles = [];
     for (const af of sync.audio_files || []) {
@@ -211,7 +234,7 @@ export async function loadArtifact(id) {
       const file = await readOpfsFile(adir, base);
       audioFiles.push({ name: af.name, file });
     }
-    return { id, meta, book, sync, coverBlob, audioFiles, mode };
+    return { id, meta, book, sync, annotations, coverBlob, audioFiles, mode };
   }
   const rec = await idbGet(id);
   if (!rec) throw new Error('Artifact not found');
@@ -226,6 +249,11 @@ export async function parseArtifactZip(zipSource, knownMeta) {
   if (!bookF || !syncF) throw new Error('Not a valid .rabook artifact (missing book.json / sync.json)');
   const book = JSON.parse(await bookF.async('string'));
   const sync = JSON.parse(await syncF.async('string'));
+  let annotations = emptyAnnotations();
+  const annF = zip.file(ANNOTATIONS_FILE);
+  if (annF) {
+    try { annotations = normalizeAnnotations(JSON.parse(await annF.async('string'))); } catch { /* ignore corrupt */ }
+  }
   let coverBlob = null;
   let coverName = null;
   for (const n of Object.keys(zip.files)) {
@@ -242,7 +270,7 @@ export async function parseArtifactZip(zipSource, knownMeta) {
     audioFiles.push({ name: af.name, file: new Blob([await f.async('uint8array')]) });
   }
   const meta = knownMeta || buildMeta(book, sync);
-  return { id: meta.id, meta, book, sync, coverBlob, audioFiles };
+  return { id: meta.id, meta, book, sync, annotations, coverBlob, audioFiles };
 }
 
 export async function importArtifactBlob(blob, opts = {}) {
@@ -260,6 +288,12 @@ export async function importArtifactBlob(blob, opts = {}) {
   for (const af of sync.audio_files || []) {
     if (!zip.file(af.name)) throw new Error('Artifact is missing audio file: ' + af.name);
   }
+  // reader highlights & notes travel inside the artifact
+  let annotations = emptyAnnotations();
+  const annF = zip.file(ANNOTATIONS_FILE);
+  if (annF) {
+    try { annotations = normalizeAnnotations(JSON.parse(await annF.async('string'))); } catch { annotations = emptyAnnotations(); }
+  }
   // import as a new id by default (avoids clobbering an existing library entry);
   // opts.keepId keeps the artifact's own id when it is free (pulling from the PC library)
   const wantId = String(book.id || '');
@@ -273,6 +307,8 @@ export async function importArtifactBlob(blob, opts = {}) {
   book.id = keep ? wantId : newId();
   if (!book.kind) book.kind = 'synced';
   const meta = buildMeta(book, sync);
+  meta.highlights_count = annotations.highlights.length;
+  if (annotations.updated_at) meta.annotations_updated_at = annotations.updated_at;
   const mode = await storageMode();
   if (mode === 'opfs') {
     const root = await rabooksDir(true);
@@ -281,7 +317,7 @@ export async function importArtifactBlob(blob, opts = {}) {
     let coverName = null;
     let audioSize = 0;
     for (const n of names) {
-      if (n === 'book.json' || n === 'sync.json') continue;
+      if (n === 'book.json' || n === 'sync.json' || n === ANNOTATIONS_FILE) continue;
       const u8 = await zip.file(n).async('uint8array');
       if (n.startsWith('audio/')) {
         await writeOpfsFile(adir, n.split('/').pop(), u8);
@@ -295,17 +331,40 @@ export async function importArtifactBlob(blob, opts = {}) {
     meta.size = audioSize;
     await writeOpfsFile(dir, 'book.json', JSON.stringify(book));
     await writeOpfsFile(dir, 'sync.json', JSON.stringify(sync));
+    if (annotations.highlights.length) await writeOpfsFile(dir, ANNOTATIONS_FILE, JSON.stringify(annotations));
     await writeOpfsFile(dir, 'meta.json', JSON.stringify(meta));
   } else {
-    const rebuilt = await buildArtifactZip({
-      book,
-      sync,
-      audioFiles: [],
-      cover: null,
-    });
-    // store the original zip with the new id in book.json by re-zipping files
-    await idbPut({ id: meta.id, meta, zip: blob });
+    // IndexedDB keeps one zip blob per artifact: rewrite the JSON members inside the
+    // original zip (new id in book.json + annotations.json) and store that.
+    const zip2 = await rebuildZipWith(blob, { book, annotations });
+    meta.size = zip2.size;
+    await idbPut({ id: meta.id, meta, zip: zip2 });
   }
+  return meta;
+}
+
+/** Persist the reader's highlights & notes into the stored artifact (OPFS file or IDB zip). */
+export async function saveAnnotations(id, annotations) {
+  const ann = normalizeAnnotations(annotations);
+  ann.updated_at = Date.now();
+  const mode = await storageMode();
+  if (mode === 'opfs') {
+    const root = await rabooksDir(false);
+    if (!root) throw new Error('book storage not found');
+    const dir = await root.getDirectoryHandle(id);
+    await writeOpfsFile(dir, ANNOTATIONS_FILE, JSON.stringify(ann));
+    let meta = null;
+    try { meta = JSON.parse(await (await readOpfsFile(dir, 'meta.json')).text()); } catch { meta = { id }; }
+    meta.highlights_count = ann.highlights.length;
+    meta.annotations_updated_at = ann.updated_at;
+    await writeOpfsFile(dir, 'meta.json', JSON.stringify(meta));
+    return meta;
+  }
+  const rec = await idbGet(id);
+  if (!rec) throw new Error('Artifact not found');
+  const zip = await rebuildZipWith(rec.zip, { annotations: ann });
+  const meta = { ...rec.meta, highlights_count: ann.highlights.length, annotations_updated_at: ann.updated_at, size: zip.size };
+  await idbPut({ id, meta, zip });
   return meta;
 }
 
@@ -316,6 +375,7 @@ export async function exportArtifact(id) {
     sync: art.sync,
     audioFiles: art.audioFiles.map((f) => ({ name: f.name, data: f.file })),
     cover: art.coverBlob ? { name: art.meta.cover_name || 'cover.jpg', bytes: new Uint8Array(await art.coverBlob.arrayBuffer()) } : null,
+    annotations: art.annotations,
   });
 }
 

@@ -11,7 +11,7 @@ import {
 import { planChunks } from './chunk.js';
 import {
   newId, saveArtifact, listLibrary, loadArtifact, importArtifactBlob, exportArtifact, deleteArtifact, loadProgress, storageMode,
-  loadJobMeta, loadJobFile, saveJobMetaText, saveJobFileText, listJobMetas, deleteJob,
+  saveAnnotations, loadJobMeta, loadJobFile, saveJobMetaText, saveJobFileText, listJobMetas, deleteJob,
 } from './artifact.js';
 import { createPlayer } from './player.js';
 import { initDownloadView } from './download.js';
@@ -31,6 +31,7 @@ const state = {
 const PREF_MODE = 'rabook.mode'; // 'client' | 'server'
 const PREF_TIER = 'rabook.tier'; // 'auto' | '1' | '2' | '4' | '6' | '8'
 let serverInfo = null; // /api/health payload when this host can transcribe
+let serverCaps = null; // raw /api/health payload of the rabook server (null on static hosts)
 let serverOrigin = false; // true when this page is served by serve.py (any API available)
 let serverPool = null;
 let localJobs = []; // sync jobs started in this tab (mirrored to the server when available)
@@ -67,6 +68,8 @@ function renderFileChips() {
   });
   el.innerHTML = parts.join('');
   $('start-btn').disabled = state.running || !state.epubFile || !state.audioFiles.length;
+  const rb = $('reader-btn');
+  if (rb) rb.disabled = state.running || !state.epubFile;
 }
 
 function classifyFiles(fileList) {
@@ -707,17 +710,25 @@ async function refreshLibrary() {
     const prog = loadProgress(m.id);
     const dur = fmtTime(m.duration_ms || 0);
     const pos = prog && prog.t ? fmtTime(prog.t) : null;
-    const sub = [m.author || 'Unknown author', `${m.chapter_count} ch`, dur].join(' · ');
+    const isText = m.kind === 'text';
+    const sub = [m.author || 'Unknown author', `${m.chapter_count} ch`];
+    if (!isText) sub.push(dur);
     const metaBits = [];
-    if (m.match_ratio != null) metaBits.push(`${Math.round(m.match_ratio * 100)}% aligned`);
-    metaBits.push(`${m.audio_names.length} audio file${m.audio_names.length > 1 ? 's' : ''}`);
+    if (isText) {
+      metaBits.push('Text edition — no audio');
+    } else {
+      if (m.match_ratio != null) metaBits.push(`${Math.round(m.match_ratio * 100)}% aligned`);
+      metaBits.push(`${m.audio_names.length} audio file${m.audio_names.length > 1 ? 's' : ''}`);
+    }
+    if (m.highlights_count) metaBits.push(`${m.highlights_count} highlight${m.highlights_count === 1 ? '' : 's'}`);
     if (m.ignored_files && m.ignored_files.length) metaBits.push(`${m.ignored_files.length} ignored`);
+    const metaTitle = isText ? 'Text-only reader made from an EPUB (no narration)' : `Audio order (by content): ${m.audio_names.join(' → ')}`;
     return `<div class="book-card" data-id="${escapeHtml(m.id)}">
       <div class="book-cover ph">${escapeHtml(initials(m.title))}</div>
       <div class="book-info">
         <div class="book-title">${escapeHtml(m.title)}</div>
-        <div class="book-author">${escapeHtml(sub)}${pos ? ` · at ${pos}` : ''}</div>
-        <div class="book-meta" title="Audio order (by content): ${escapeHtml(m.audio_names.join(' → '))}">${escapeHtml(metaBits.join(' · '))}</div>
+        <div class="book-author">${escapeHtml(sub.join(' · '))}${pos ? ` · at ${pos}` : ''}</div>
+        <div class="book-meta" title="${escapeHtml(metaTitle)}">${escapeHtml(metaBits.join(' · '))}</div>
       </div>
       <div class="card-actions">
         <button class="mini-btn" data-act="publish" title="Publish to the PC library (share with your other devices)" aria-label="Publish to PC library">⇧</button>
@@ -790,11 +801,20 @@ async function refreshServerBooks(localItems) {
   }
   sec.hidden = false;
   list.innerHTML = state.serverBooks.map((b) => {
+    const isText = b.kind === 'text';
     const dur = fmtTime(b.duration_ms || 0);
-    const sub = [b.author || 'Unknown author', `${b.chapter_count || 0} ch`, dur, fmtSize(b.size || 0)].join(' · ');
+    const subParts = [b.author || 'Unknown author', `${b.chapter_count || 0} ch`];
+    if (!isText) subParts.push(dur);
+    subParts.push(fmtSize(b.size || 0));
+    const sub = subParts.join(' · ');
     const bits = [];
-    if (b.match_ratio != null) bits.push(`${Math.round(b.match_ratio * 100)}% aligned`);
-    if (b.model) bits.push(b.model);
+    if (isText) {
+      bits.push('text edition (EPUB only)');
+    } else {
+      if (b.match_ratio != null) bits.push(`${Math.round(b.match_ratio * 100)}% aligned`);
+      if (b.model) bits.push(b.model);
+    }
+    if (b.highlights_count) bits.push(`${b.highlights_count} highlight${b.highlights_count === 1 ? '' : 's'}`);
     bits.push('on this PC');
     const fname = (safeFileName(b.title || b.id)).slice(0, 60) + '.rabook';
     return `<div class="book-card srv-card" data-id="${escapeHtml(b.id)}">
@@ -1064,6 +1084,22 @@ function showView(view) {
   document.body.dataset.view = view;
 }
 
+// Highlights & notes are saved into the book's artifact (annotations.json inside the
+// .rabook). Writes are serialised through one promise chain so rapid note edits can't race.
+let annotSaveChain = Promise.resolve();
+
+function persistAnnotations(id, ann) {
+  annotSaveChain = annotSaveChain.then(async () => {
+    try {
+      await saveAnnotations(id, ann);
+    } catch (e) {
+      console.error(e);
+      setError('Could not save highlights/notes into the .rabook: ' + (e && e.message ? e.message : e));
+    }
+  });
+  return annotSaveChain;
+}
+
 async function openBook(id) {
   try {
     const art = await loadArtifact(id);
@@ -1072,8 +1108,10 @@ async function openBook(id) {
       onBack: async () => {
         state.player = null;
         showView('library');
+        await annotSaveChain;
         await refreshLibrary();
       },
+      onAnnotationsChange: (ann) => persistAnnotations(id, ann),
     });
   } catch (e) {
     console.error(e);
@@ -1124,6 +1162,47 @@ async function importArtifactFlow(file) {
   }
 }
 
+// ---------------- EPUB-only reader (server feature): EPUB -> text-only .rabook ----------------
+// Hands just the EPUB to serve.py (/api/epub-to-rabook): the PC parses it (epub_reader.py),
+// stores a text-only .rabook (no audio) in the PC library and returns the zip, which is
+// imported on this device and opened in the reader.
+
+async function runEpubReader() {
+  if (state.running) return;
+  const file = state.epubFile;
+  if (!file) return;
+  setError('');
+  setSummary(`Turning “${file.name}” into a text-only reader on your PC…`, false);
+  state.running = true;
+  renderFileChips();
+  try {
+    const r = await fetch('/api/epub-to-rabook', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/epub+zip' },
+      body: file,
+    });
+    if (!r.ok) {
+      let msg = `HTTP ${r.status}`;
+      try { const j = await r.json(); if (j && j.error) msg = j.error; } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const blob = await r.blob();
+    const meta = await importArtifactBlob(blob, { keepId: true });
+    window.__lastReaderInfo = { id: meta.id, title: meta.title, chapters: meta.chapter_count, size: blob.size };
+    setSummary(`Reader ready: “${meta.title}” — ${meta.chapter_count} chapters, text-only .rabook saved on this device and in the PC library.`);
+    clearFiles();
+    await refreshLibrary();
+    await openBook(meta.id);
+  } catch (e) {
+    console.error(e);
+    setError('Could not build the reader: ' + (e && e.message ? e.message : e));
+    setSummary('');
+  } finally {
+    state.running = false;
+    renderFileChips();
+  }
+}
+
 // ---------------- wiring ----------------
 
 function init() {
@@ -1150,6 +1229,7 @@ function init() {
     });
   }
   $('start-btn').onclick = runSync;
+  $('reader-btn').onclick = runEpubReader;
 
   $('file-chips').addEventListener('click', (e) => {
     const btn = e.target instanceof Element ? e.target.closest('[data-rm]') : null;
@@ -1237,9 +1317,14 @@ function init() {
     });
     applyServerHealth();
     checkServerHealth().then((info) => {
-      serverOrigin = !!(info && (info.app === 'rabook-serve' || info.transcribe || info.download || info.books));
+      serverCaps = info || null;
+      serverOrigin = !!(info && (info.app === 'rabook-serve' || info.transcribe || info.download || info.books || info.epub_reader));
       serverInfo = info && info.transcribe ? info : null;
       applyServerHealth();
+      // "EPUB → reader" is a server feature (serve.py /api/epub-to-rabook); hidden on static hosts
+      const rb = $('reader-btn');
+      if (rb) rb.hidden = !(serverCaps && serverCaps.epub_reader);
+      renderFileChips();
       // static host (e.g. GitHub Pages reader): offer to jump to the PC server for its features
       const pc = $('pc-connect');
       if (pc) {

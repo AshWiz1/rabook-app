@@ -3,6 +3,10 @@
 
 import { fmtTime } from './audio.js';
 import { loadProgress, saveProgress } from './artifact.js';
+import {
+  emptyAnnotations, normalizeAnnotations, newHighlightId, sortHighlights,
+  buildHighlightsJson, buildHighlightsMarkdown, highlightsFileBase,
+} from './annotations.js';
 
 const TAG_MAP = { p: 'p', h1: 'h1', h2: 'h2', h3: 'h3', h4: 'h4', quote: 'blockquote', li: 'li', pre: 'pre' };
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
@@ -31,17 +35,19 @@ const ICON = {
   fw: '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/><text x="12" y="15.5" font-size="7.5" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none">15</text></svg>',
   width: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h18"/><path d="M7 8l-4 4 4 4"/><path d="M17 8l4 4-4 4"/></svg>',
   menu: '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>',
+  hl: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 11-6 6v3h9l3-9"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>',
 };
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
-export function createPlayer(root, art, { onBack }) {
+export function createPlayer(root, art, { onBack, onAnnotationsChange }) {
   const { id, book, sync, audioFiles, coverBlob } = art;
   const chapters = book.chapters;
   const words = sync.words || [];
   const files = sync.audio_files || [];
+  const textOnly = !files.length; // EPUB-only reader: no narration, no player bar
   const totalMs = Math.max(1, sync.duration_ms || 0);
   const urls = audioFiles.map((f) => URL.createObjectURL(f.file));
   let coverUrl = null;
@@ -107,6 +113,7 @@ export function createPlayer(root, art, { onBack }) {
       <button class="icon-btn" id="pl-back" aria-label="Back to library">${ICON.back}</button>
       <div class="topbar-title"><div class="ttl" id="pl-title"></div><div class="sub" id="pl-sub"></div></div>
       <button class="icon-btn" id="pl-width" aria-label="Reader width" title="Reader width">${ICON.width}</button>
+      <button class="icon-btn hl-btn" id="pl-hlbtn" aria-label="Highlights and notes" title="Highlights &amp; notes">${ICON.hl}<span class="hl-count" id="pl-hl-count" hidden></span></button>
       <button class="icon-btn" id="pl-listbtn" aria-label="Contents" title="Contents">${ICON.list}</button>
     </header>
     <main class="reader" id="pl-reader"><article class="chapter" id="pl-chapter"></article></main>
@@ -150,6 +157,42 @@ export function createPlayer(root, art, { onBack }) {
         <div class="sheet-body" id="pl-width-body"></div>
       </div>
     </div>
+    <div class="sheet-backdrop" id="hl-sheet" hidden>
+      <div class="sheet">
+        <div class="sheet-head"><h3>Highlights &amp; notes <span class="hl-sheet-count" id="hl-sheet-count"></span></h3><button class="icon-btn" id="hl-sheet-x" aria-label="Close">✕</button></div>
+        <div class="sheet-body">
+          <div class="hl-export-row">
+            <button class="btn" id="hl-export-md" type="button" title="Download highlights and notes as a Markdown file">⤓ Notes (.md)</button>
+            <button class="btn" id="hl-export-json" type="button" title="Download highlights and notes as JSON (for AI / note tools)">⤓ JSON</button>
+            <button class="btn ghost" id="hl-copy-md" type="button" title="Copy highlights and notes as Markdown">Copy Markdown</button>
+          </div>
+          <div class="hint hl-store-hint">Saved inside this book’s .rabook — highlights and notes travel with the book when you export, import or publish it.</div>
+          <div id="hl-list"></div>
+        </div>
+      </div>
+    </div>
+    <div class="sheet-backdrop" id="hl-edit" hidden>
+      <div class="sheet sheet-small">
+        <div class="sheet-head"><h3>Highlight</h3><button class="icon-btn" id="hl-edit-x" aria-label="Close">✕</button></div>
+        <div class="sheet-body">
+          <div class="hl-edit-ch" id="hl-edit-ch"></div>
+          <blockquote class="hl-edit-quote" id="hl-edit-quote"></blockquote>
+          <label class="hl-note-label" for="hl-note-input">Personal note</label>
+          <textarea id="hl-note-input" class="hl-note-input" rows="4" placeholder="Write a note about this passage…"></textarea>
+          <div class="hl-edit-foot">
+            <button class="btn ghost hl-danger" id="hl-delete" type="button">Delete highlight</button>
+            <span class="hint hl-edit-status" id="hl-edit-status"></span>
+            <button class="btn primary" id="hl-edit-done" type="button">Done</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="hl-selbar" id="hl-selbar" hidden>
+      <span class="hl-selquote" id="hl-selquote"></span>
+      <button class="hl-act primary" type="button" data-hl-act="mark">Highlight</button>
+      <button class="hl-act" type="button" data-hl-act="note">＋ Note</button>
+      <button class="hl-act ghost" type="button" data-hl-act="cancel" aria-label="Cancel selection">✕</button>
+    </div>
     <div class="toast" id="pl-toast" hidden></div>
   </div>`;
 
@@ -173,9 +216,22 @@ export function createPlayer(root, art, { onBack }) {
   const widthBody = $('#pl-width-body');
   const toastEl = $('#pl-toast');
   const playerEl = root.querySelector('.player');
+  playerEl.classList.toggle('text-only', textOnly);
   const playerbar = $('#pl-bar');
   const drawerBd = $('#pl-drawer-bd');
   const menuBtn = $('#pl-menu-btn');
+  const hlBtn = $('#pl-hlbtn');
+  const hlCountEl = $('#pl-hl-count');
+  const hlSheet = $('#hl-sheet');
+  const hlSheetCount = $('#hl-sheet-count');
+  const hlList = $('#hl-list');
+  const hlEdit = $('#hl-edit');
+  const hlEditCh = $('#hl-edit-ch');
+  const hlEditQuote = $('#hl-edit-quote');
+  const hlEditStatus = $('#hl-edit-status');
+  const hlNote = $('#hl-note-input');
+  const selBar = $('#hl-selbar');
+  const selQuote = $('#hl-selquote');
 
   // -------- audio engine --------
   const audio = new Audio();
@@ -266,6 +322,406 @@ export function createPlayer(root, art, { onBack }) {
     toastTimer = setTimeout(() => { toastEl.hidden = true; }, 3500);
   }
 
+  // -------- highlights & personal notes (persisted in the artifact's annotations.json) --------
+  let annotations = normalizeAnnotations(art.annotations || emptyAnnotations());
+  let pendingSel = null; // { ranges:[{block,start,end}], quote } — selection awaiting Highlight / Note
+  let selTimer = 0;
+  let barTouching = false;
+  let editingId = null;
+  let noteTimer = 0;
+
+  const cloneAnn = () => JSON.parse(JSON.stringify(annotations));
+
+  function persistAnnotations() {
+    annotations.updated_at = Date.now();
+    updateHlCount();
+    if (onAnnotationsChange) {
+      try { onAnnotationsChange(cloneAnn()); } catch (e) { console.error(e); }
+    }
+  }
+
+  function updateHlCount() {
+    if (!hlCountEl) return;
+    const n = annotations.highlights.length;
+    hlCountEl.textContent = n > 99 ? '99+' : String(n);
+    hlCountEl.hidden = n === 0;
+  }
+
+  function findHighlight(id) {
+    return annotations.highlights.find((h) => h.id === id) || null;
+  }
+
+  function selEscape(v) {
+    return (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(v) : String(v).replace(/["\\]/g, '\\$&');
+  }
+
+  // --- anchor: DOM selection -> char-offset ranges inside block texts (snapped to words) ---
+  function blockForNode(node) {
+    const el = node && (node.nodeType === 1 ? node : node.parentElement);
+    if (!el || !el.closest) return null;
+    const blk = el.closest('.blk[data-bi]');
+    return blk && article.contains(blk) ? blk : null;
+  }
+
+  function offsetInBlock(blkEl, node, off) {
+    try {
+      const r = document.createRange();
+      r.selectNodeContents(blkEl);
+      r.setEnd(node, off);
+      return r.toString().length;
+    } catch { return -1; }
+  }
+
+  function computeSelection() {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+    const range = sel.getRangeAt(0);
+    const startBlk = blockForNode(range.startContainer);
+    const endBlk = blockForNode(range.endContainer);
+    if (!startBlk || !endBlk) return null;
+    const blocks = Array.from(article.querySelectorAll('.blk[data-bi]'));
+    const i0 = blocks.indexOf(startBlk);
+    const i1 = blocks.indexOf(endBlk);
+    if (i0 < 0 || i1 < 0) return null;
+    const ch = chapters[viewChapter];
+    if (!ch) return null;
+    const ranges = [];
+    for (let k = i0; k <= i1; k++) {
+      const el = blocks[k];
+      const bi = parseInt(el.getAttribute('data-bi'), 10);
+      const blk = ch.blocks[bi];
+      if (!blk) continue;
+      const text = blk.text || '';
+      let s = k === i0 ? offsetInBlock(el, range.startContainer, range.startOffset) : 0;
+      let e = k === i1 ? offsetInBlock(el, range.endContainer, range.endOffset) : text.length;
+      if (s < 0 || e < 0) continue;
+      s = Math.max(0, Math.min(s, text.length));
+      e = Math.max(0, Math.min(e, text.length));
+      const ws = blockWords.get(viewChapter + ':' + bi) || [];
+      if (ws.length) {
+        // snap to whole words: expands a partially selected first/last word, trims whitespace
+        let ns = -1;
+        let ne = -1;
+        for (const w of ws) {
+          if (w.o + w.w.length > s && w.o < e) {
+            if (ns < 0) ns = w.o;
+            ne = w.o + w.w.length;
+          }
+        }
+        if (ns < 0) continue;
+        s = ns;
+        e = ne;
+      } else {
+        const seg = text.slice(s, e);
+        s += seg.length - seg.trimStart().length;
+        e -= seg.length - seg.trimEnd().length;
+        if (e <= s) continue;
+      }
+      ranges.push({ block: bi, start: s, end: e });
+    }
+    if (!ranges.length) return null;
+    const quote = ranges
+      .map((r) => ch.blocks[r.block].text.slice(r.start, r.end).replace(/[ \t\r\n]+/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n\n');
+    if (!quote) return null;
+    return { ranges, quote };
+  }
+
+  function refreshSelBar() {
+    if (!selBar) return;
+    const p = computeSelection();
+    if (p) {
+      pendingSel = p;
+      selQuote.textContent = p.quote.length > 46 ? p.quote.slice(0, 44).trimEnd() + '…' : p.quote;
+      if (!textOnly && layoutId === 'bottom') {
+        const pr = playerbar.getBoundingClientRect();
+        selBar.style.bottom = Math.max(12, window.innerHeight - pr.top + 10) + 'px';
+      } else {
+        selBar.style.bottom = '';
+      }
+      selBar.hidden = false;
+    } else if (!barTouching) {
+      pendingSel = null;
+      selBar.hidden = true;
+    }
+  }
+
+  function onSelectionChange() {
+    clearTimeout(selTimer);
+    selTimer = setTimeout(refreshSelBar, 220);
+  }
+
+  function clearSelection() {
+    try { window.getSelection().removeAllRanges(); } catch { /* ignore */ }
+    pendingSel = null;
+    selBar.hidden = true;
+  }
+
+  function findOverlap(chapter, ranges, ignoreId) {
+    for (const h of annotations.highlights) {
+      if (h.chapter !== chapter || h.id === ignoreId) continue;
+      for (const a of h.ranges) {
+        for (const b of ranges) {
+          if (a.block === b.block && a.start < b.end && b.start < a.end) return h;
+        }
+      }
+    }
+    return null;
+  }
+
+  function createHighlight(act) {
+    const p = pendingSel;
+    if (!p) { selBar.hidden = true; return; }
+    const existing = findOverlap(viewChapter, p.ranges, null);
+    if (existing) {
+      clearSelection();
+      showToast('Already highlighted — edit its note instead');
+      openEditSheet(existing.id);
+      return;
+    }
+    const now = Date.now();
+    const h = {
+      id: newHighlightId(),
+      chapter: viewChapter,
+      ranges: p.ranges,
+      quote: p.quote,
+      note: '',
+      created_at: now,
+      updated_at: now,
+    };
+    annotations.highlights.push(h);
+    persistAnnotations();
+    clearSelection();
+    applyHighlights();
+    if (act === 'note') openEditSheet(h.id);
+    else showToast('Highlighted — tap it to add a note');
+  }
+
+  // --- render marks: wrap each highlight range in <mark class="hl"> ---
+  function unwrapMarks() {
+    article.querySelectorAll('mark.hl').forEach((m) => {
+      const parent = m.parentNode;
+      if (!parent) return;
+      while (m.firstChild) parent.insertBefore(m.firstChild, m);
+      parent.removeChild(m);
+      parent.normalize();
+    });
+  }
+
+  function textPoint(blkEl, off) {
+    const walker = document.createTreeWalker(blkEl, NodeFilter.SHOW_TEXT);
+    let remain = Math.max(0, off);
+    let last = null;
+    while (walker.nextNode()) {
+      const n = walker.currentNode;
+      const len = n.nodeValue.length;
+      if (remain <= len) return { node: n, offset: remain };
+      remain -= len;
+      last = n;
+    }
+    if (last) return { node: last, offset: last.nodeValue.length };
+    return null;
+  }
+
+  function applyHighlights() {
+    if (!article.querySelector('mark.hl') && !annotations.highlights.length) return;
+    unwrapMarks();
+    const hs = annotations.highlights.filter((h) => h.chapter === viewChapter);
+    for (const h of hs) {
+      for (const r of h.ranges) {
+        const blkEl = article.querySelector(`.blk[data-bi="${r.block}"]`);
+        if (!blkEl) continue;
+        const sp = textPoint(blkEl, r.start);
+        const ep = textPoint(blkEl, r.end);
+        if (!sp || !ep) continue;
+        const range = document.createRange();
+        try {
+          range.setStart(sp.node, sp.offset);
+          range.setEnd(ep.node, ep.offset);
+        } catch { continue; }
+        if (range.collapsed) continue;
+        const mark = document.createElement('mark');
+        mark.className = 'hl' + (h.note && h.note.trim() ? ' has-note' : '');
+        mark.setAttribute('data-hl', h.id);
+        try {
+          range.surroundContents(mark);
+        } catch {
+          try {
+            const frag = range.extractContents();
+            mark.appendChild(frag);
+            range.insertNode(mark);
+          } catch { /* skip this range */ }
+        }
+      }
+    }
+  }
+
+  function marksFor(id) {
+    return article.querySelectorAll(`mark.hl[data-hl="${selEscape(id)}"]`);
+  }
+
+  // --- edit sheet: view the quote, write/edit a personal note, delete ---
+  function openEditSheet(id) {
+    const h = findHighlight(id);
+    if (!h) return;
+    editingId = id;
+    clearTimeout(noteTimer);
+    const ch = chapters[h.chapter];
+    hlEditCh.textContent = ch ? ch.title : `Chapter ${h.chapter + 1}`;
+    hlEditQuote.textContent = h.quote || '';
+    hlNote.value = h.note || '';
+    hlEditStatus.textContent = '';
+    selBar.hidden = true;
+    article.querySelectorAll('mark.hl.open').forEach((m) => m.classList.remove('open'));
+    marksFor(id).forEach((m) => m.classList.add('open'));
+    hlEdit.hidden = false;
+    setTimeout(() => { try { hlNote.focus({ preventScroll: true }); } catch { /* ignore */ } }, 80);
+  }
+
+  function commitNote() {
+    clearTimeout(noteTimer);
+    if (!editingId) return;
+    const h = findHighlight(editingId);
+    if (!h) return;
+    const v = hlNote.value.replace(/\s+$/, '');
+    if (v === (h.note || '')) {
+      if (hlEditStatus.textContent === 'Saving…') hlEditStatus.textContent = '';
+      return;
+    }
+    h.note = v;
+    h.updated_at = Date.now();
+    persistAnnotations();
+    marksFor(h.id).forEach((m) => m.classList.toggle('has-note', !!v.trim()));
+    hlEditStatus.textContent = "Saved · stored in this book's .rabook";
+  }
+
+  function closeEditSheet() {
+    commitNote();
+    hlEdit.hidden = true;
+    editingId = null;
+    article.querySelectorAll('mark.hl.open').forEach((m) => m.classList.remove('open'));
+    if (!hlSheet.hidden) renderHlList();
+  }
+
+  function deleteHighlight(id) {
+    const i = annotations.highlights.findIndex((h) => h.id === id);
+    if (i < 0) return;
+    annotations.highlights.splice(i, 1);
+    persistAnnotations();
+    if (editingId === id) {
+      clearTimeout(noteTimer);
+      hlEdit.hidden = true;
+      editingId = null;
+      article.querySelectorAll('mark.hl.open').forEach((m) => m.classList.remove('open'));
+    }
+    applyHighlights();
+    if (!hlSheet.hidden) renderHlList();
+    showToast('Highlight deleted');
+  }
+
+  // --- "Highlights & notes" list sheet: browse, jump, edit, delete, export ---
+  function renderHlList() {
+    const hs = sortHighlights(annotations.highlights);
+    hlSheetCount.textContent = hs.length ? `(${hs.length})` : '';
+    if (!hs.length) {
+      hlList.innerHTML = '<div class="empty">No highlights yet.<br>Select text while reading, then tap <b>Highlight</b> or <b>＋ Note</b>. Highlights and notes are saved inside this book’s .rabook.</div>';
+      return;
+    }
+    hlList.innerHTML = hs.map((h) => {
+      const ch = chapters[h.chapter];
+      const chTitle = ch ? ch.title : `Chapter ${h.chapter + 1}`;
+      const note = (h.note || '').trim();
+      const noteHtml = note
+        ? `<div class="hl-item-note">${escapeHtml(note).replace(/\n/g, '<br>')}</div>`
+        : '<div class="hl-item-nonote">No note yet — tap ✎ to add one</div>';
+      return `<div class="hl-item" data-hl-id="${escapeHtml(h.id)}">
+        <div class="hl-item-ch">${escapeHtml(chTitle)}</div>
+        <blockquote class="hl-item-quote">${escapeHtml(h.quote || '')}</blockquote>
+        ${noteHtml}
+        <div class="hl-item-actions">
+          <button class="mini-btn" type="button" data-hl-list-act="edit" title="Edit note" aria-label="Edit note">✎</button>
+          <button class="mini-btn" type="button" data-hl-list-act="delete" title="Delete highlight" aria-label="Delete highlight">✕</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  function openHlSheet() {
+    renderHlList();
+    hlSheet.hidden = false;
+  }
+
+  function jumpToHighlight(id) {
+    const h = findHighlight(id);
+    if (!h) return;
+    const first = h.ranges[0];
+    if (!first) return;
+    hlSheet.hidden = true;
+    if (h.chapter !== viewChapter) {
+      if (rangeByChapter.has(h.chapter)) jumpChapter(h.chapter, false, first.block);
+      else { audio.pause(); renderChapter(h.chapter); }
+    } else if (!audio.paused) {
+      audio.pause();
+    }
+    // renderChapter() is synchronous, so the marks are already in the DOM here
+    const mark = article.querySelector(`mark.hl[data-hl="${selEscape(h.id)}"]`);
+    const blkEl = article.querySelector(`.blk[data-bi="${first.block}"]`);
+    const target = mark || blkEl;
+    if (!target) return;
+    try { target.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch { target.scrollIntoView(); }
+    const ms = marksFor(h.id);
+    ms.forEach((m) => m.classList.add('flash'));
+    setTimeout(() => ms.forEach((m) => m.classList.remove('flash')), 1500);
+  }
+
+  function downloadFile(name, content, mime) {
+    const blob = content instanceof Blob ? content : new Blob([content], { type: mime || 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+
+  function exportHighlights(kind) {
+    const n = annotations.highlights.length;
+    if (!n) { showToast('No highlights to export yet'); return; }
+    const info = { id, title: book.title, author: book.author, chapters };
+    const base = highlightsFileBase(info);
+    if (kind === 'json') {
+      downloadFile(`${base} — highlights.json`, JSON.stringify(buildHighlightsJson(info, annotations), null, 2), 'application/json');
+      showToast(`Exported ${n} highlight${n === 1 ? '' : 's'} as JSON`);
+    } else {
+      downloadFile(`${base} — highlights.md`, buildHighlightsMarkdown(info, annotations), 'text/markdown');
+      showToast(`Exported ${n} highlight${n === 1 ? '' : 's'} as Markdown`);
+    }
+  }
+
+  async function copyMarkdown() {
+    const n = annotations.highlights.length;
+    if (!n) { showToast('No highlights to copy yet'); return; }
+    const md = buildHighlightsMarkdown({ id, title: book.title, author: book.author, chapters }, annotations);
+    let ok = false;
+    try { await navigator.clipboard.writeText(md); ok = true; } catch { ok = false; }
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = md;
+        ta.style.position = 'fixed';
+        ta.style.top = '-1000px';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        ta.remove();
+      } catch { ok = false; }
+    }
+    showToast(ok ? 'Copied highlights as Markdown' : 'Could not copy — use Export instead');
+  }
+
   function audioErr(e) {
     return e && e.name === 'NotAllowedError' ? 'Tap play to start' : 'Could not start playback';
   }
@@ -309,7 +765,7 @@ export function createPlayer(root, art, { onBack }) {
     const ch = chapters[ci];
     if (!ch) return;
     const parts = [];
-    if (!rangeByChapter.has(ci)) {
+    if (!textOnly && !rangeByChapter.has(ci)) {
       parts.push('<div class="noaudio-banner"><span class="noaudio-pill">no audio</span> This chapter has no narration — you can still read it here.</div>');
     }
     ch.blocks.forEach((blk, bi) => {
@@ -325,7 +781,7 @@ export function createPlayer(root, art, { onBack }) {
       }
       if (pos < text.length) inner.push(escapeHtml(text.slice(pos)));
       const tag = TAG_MAP[blk.type] || 'p';
-      parts.push(`<${tag} class="blk blk-${blk.type}">${inner.join('')}</${tag}>`);
+      parts.push(`<${tag} class="blk blk-${blk.type}" data-bi="${bi}">${inner.join('')}</${tag}>`);
     });
     parts.push('<div class="chapter-end">· · ·</div>');
     parts.push(`<div class="chapter-endnav">
@@ -333,11 +789,13 @@ export function createPlayer(root, art, { onBack }) {
       <button class="nav-btn" data-nav="1"${ci >= chapters.length - 1 ? ' disabled' : ''}>Next chapter →</button>
     </div>`);
     article.innerHTML = parts.join('');
-    applyWidth();
     viewChapter = ci;
+    applyWidth();
+    applyHighlights();
     activeWord = -1;
     reader.scrollTop = 0;
     updateHeader();
+    if (textOnly) saveProgress(id, 0, ci); // text editions resume at the last chapter read
   }
 
   function updateHeader() {
@@ -346,10 +804,15 @@ export function createPlayer(root, art, { onBack }) {
     subEl.textContent = `${book.title}${book.author ? ' · ' + book.author : ''}`;
     chChip.textContent = `Ch ${viewChapter + 1}/${chapters.length}`;
     const hasAudio = rangeByChapter.has(viewChapter);
-    statusEl.textContent = !hasAudio
-      ? 'No audio for this chapter — text only'
-      : `Synced audiobook${matchRatio != null ? ' · ' + Math.round(matchRatio * 100) + '% aligned' : ''}`;
-    statusEl.classList.toggle('noaudio', !hasAudio);
+    if (textOnly) {
+      statusEl.textContent = 'Text edition · no audio';
+      statusEl.classList.remove('noaudio');
+    } else {
+      statusEl.textContent = !hasAudio
+        ? 'No audio for this chapter — text only'
+        : `Synced audiobook${matchRatio != null ? ' · ' + Math.round(matchRatio * 100) + '% aligned' : ''}`;
+      statusEl.classList.toggle('noaudio', !hasAudio);
+    }
     setMediaMeta();
   }
 
@@ -619,7 +1082,9 @@ export function createPlayer(root, art, { onBack }) {
         <span class="ch-title">${w.label}</span><span class="ch-state">${w.sub}</span></button>`).join('');
     const layoutRows = LAYOUTS.map((l) => `<button class="chapter-row option-row${l.id === layoutId ? ' cur' : ''}" data-layout="${l.id}">
         <span class="ch-title">${l.label}</span><span class="ch-state">${l.sub}</span></button>`).join('');
-    widthBody.innerHTML = `<div class="sheet-group">Text width</div>${widthRows}<div class="sheet-group">Player controls</div>${layoutRows}`;
+    widthBody.innerHTML = textOnly
+      ? `<div class="sheet-group">Text width</div>${widthRows}`
+      : `<div class="sheet-group">Text width</div>${widthRows}<div class="sheet-group">Player controls</div>${layoutRows}`;
     widthSheet.hidden = false;
   }
   widthBtn.onclick = openWidthSheet;
@@ -677,6 +1142,18 @@ export function createPlayer(root, art, { onBack }) {
       stepChapter(parseInt(nav.getAttribute('data-nav'), 10));
       return;
     }
+    // tapping a highlighted passage opens its note editor (instead of seeking)
+    const mark = e.target.closest('mark.hl');
+    if (mark) {
+      const hid = mark.getAttribute('data-hl');
+      if (hid) openEditSheet(hid);
+      return;
+    }
+    // a text selection in progress shouldn't also jump the audio
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.rangeCount) {
+      try { if (article.contains(sel.getRangeAt(0).commonAncestorContainer)) return; } catch { /* ignore */ }
+    }
     const t = e.target.closest('[data-wi]');
     if (!t) return;
     const wi = parseInt(t.getAttribute('data-wi'), 10);
@@ -704,8 +1181,9 @@ export function createPlayer(root, art, { onBack }) {
         const r = rangeByChapter.get(ci);
         const cur = ci === viewChapter ? ' cur' : '';
         if (cur) seen.add(ci);
-        const state = r ? fmtTime(r.end_ms - r.start_ms) : '<span class="noaudio-pill">no audio</span>';
-        return `<button class="chapter-row toc-row${cur}${r ? '' : ' noaudio'}" data-ci="${ci}" data-block="${e.block != null ? e.block : ''}" style="padding-left:${indent}px" title="${escapeHtml(e.label)}">
+        const state = textOnly ? '' : (r ? fmtTime(r.end_ms - r.start_ms) : '<span class="noaudio-pill">no audio</span>');
+        const noaud = !textOnly && !r ? ' noaudio' : '';
+        return `<button class="chapter-row toc-row${cur}${noaud}" data-ci="${ci}" data-block="${e.block != null ? e.block : ''}" style="padding-left:${indent}px" title="${escapeHtml(e.label)}">
           <span class="ch-title">${escapeHtml(e.label || chapters[ci].title)}</span><span class="ch-state">${state}</span>
         </button>`;
       }).join('');
@@ -713,8 +1191,9 @@ export function createPlayer(root, art, { onBack }) {
       // older artifacts (no TOC saved): flat list in EPUB reading order
       rows = chapters.map((c, ci) => {
         const r = rangeByChapter.get(ci);
-        const state = r ? fmtTime(r.end_ms - r.start_ms) : '<span class="noaudio-pill">no audio</span>';
-        return `<button class="chapter-row${ci === viewChapter ? ' cur' : ''}${r ? '' : ' noaudio'}" data-ci="${ci}" data-block="">
+        const state = textOnly ? '' : (r ? fmtTime(r.end_ms - r.start_ms) : '<span class="noaudio-pill">no audio</span>');
+        const noaud = !textOnly && !r ? ' noaudio' : '';
+        return `<button class="chapter-row${ci === viewChapter ? ' cur' : ''}${noaud}" data-ci="${ci}" data-block="">
           <span class="ch-num">${ci + 1}</span><span class="ch-title">${escapeHtml(c.title)}</span><span class="ch-state">${state}</span>
         </button>`;
       }).join('');
@@ -738,28 +1217,93 @@ export function createPlayer(root, art, { onBack }) {
     jumpChapter(ci, !audio.paused, blockIdx);
   });
 
+  // -------- highlights & notes wiring --------
+  hlBtn.onclick = openHlSheet;
+  $('#hl-sheet-x').onclick = () => { hlSheet.hidden = true; };
+  hlSheet.addEventListener('click', (e) => {
+    if (e.target === hlSheet) { hlSheet.hidden = true; return; }
+    const t = e.target instanceof Element ? e.target : null;
+    if (!t) return;
+    const item = t.closest('.hl-item');
+    if (!item) return;
+    const hid = item.getAttribute('data-hl-id');
+    const act = t.closest('[data-hl-list-act]');
+    if (act) {
+      const a = act.getAttribute('data-hl-list-act');
+      if (a === 'edit') openEditSheet(hid);
+      else if (a === 'delete') deleteHighlight(hid);
+      return;
+    }
+    jumpToHighlight(hid);
+  });
+  $('#hl-export-md').onclick = () => exportHighlights('md');
+  $('#hl-export-json').onclick = () => exportHighlights('json');
+  $('#hl-copy-md').onclick = copyMarkdown;
+
+  $('#hl-edit-x').onclick = closeEditSheet;
+  $('#hl-edit-done').onclick = closeEditSheet;
+  hlEdit.addEventListener('click', (e) => { if (e.target === hlEdit) closeEditSheet(); });
+  $('#hl-delete').onclick = () => { if (editingId) deleteHighlight(editingId); };
+  hlNote.addEventListener('input', () => {
+    hlEditStatus.textContent = 'Saving…';
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(commitNote, 450);
+  });
+
+  // selection bar (appears while text is selected in the chapter): Highlight / ＋ Note / ✕
+  selBar.addEventListener('mousedown', (e) => e.preventDefault()); // keep the selection while clicking
+  selBar.addEventListener('click', (e) => {
+    barTouching = false;
+    const b = e.target instanceof Element ? e.target.closest('[data-hl-act]') : null;
+    if (!b) return;
+    const act = b.getAttribute('data-hl-act');
+    if (act === 'cancel') { clearSelection(); return; }
+    createHighlight(act);
+  });
+  ['pointerdown', 'touchstart'].forEach((ev) => selBar.addEventListener(ev, () => {
+    barTouching = true;
+    setTimeout(() => { barTouching = false; }, 700);
+  }, { passive: true }));
+  document.addEventListener('selectionchange', onSelectionChange);
+  const onKeyDown = (e) => {
+    if (e.key !== 'Escape') return;
+    if (!hlEdit.hidden) closeEditSheet();
+    else if (!hlSheet.hidden) hlSheet.hidden = true;
+  };
+  document.addEventListener('keydown', onKeyDown);
+
   // -------- lifecycle --------
-  const onPageHide = () => saveProg();
-  const onVis = () => { if (document.visibilityState === 'hidden') saveProg(); };
+  // also flush any in-progress note edit when the app goes to the background / closes
+  const onPageHide = () => { saveProg(); if (editingId) commitNote(); };
+  const onVis = () => { if (document.visibilityState === 'hidden') { saveProg(); if (editingId) commitNote(); } };
   window.addEventListener('pagehide', onPageHide);
   document.addEventListener('visibilitychange', onVis);
 
-  // initial position: resume saved time (or start of first playable chapter)
+  // initial position: resume saved time (or start of first playable chapter);
+  // text editions resume at the last chapter read
   const saved = loadProgress(id);
   let t0 = 0;
   if (saved && saved.t > 0 && saved.t < totalMs - 1000) t0 = saved.t;
   else if (matchedChapters.length) t0 = matchedChapters[0].start_ms;
   t0 = Math.max(0, Math.min(t0, totalMs - 100));
-  renderChapter(chapterForT(t0));
+  const startChapter = textOnly
+    ? (saved && Number.isInteger(saved.chapter) && chapters[saved.chapter] ? saved.chapter : 0)
+    : chapterForT(t0);
+  renderChapter(startChapter);
   seekTo(t0, { play: false, follow: false });
+  updateHlCount();
 
   function destroy() {
     stopRaf();
+    clearTimeout(selTimer);
+    clearTimeout(noteTimer);
     try { audio.pause(); } catch { /* ignore */ }
     audio.removeAttribute('src');
     audio.load();
     window.removeEventListener('pagehide', onPageHide);
     document.removeEventListener('visibilitychange', onVis);
+    document.removeEventListener('selectionchange', onSelectionChange);
+    document.removeEventListener('keydown', onKeyDown);
     for (const u of urls) URL.revokeObjectURL(u);
     if (coverUrl) URL.revokeObjectURL(coverUrl);
     root.innerHTML = '';

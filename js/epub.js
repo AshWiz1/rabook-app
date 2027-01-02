@@ -1,5 +1,5 @@
 // EPUB parsing in the browser: zip bytes -> { title, author, language, chapters, cover }
-// Mirrors the backend app/epub.py behaviour (spine order, nav/NCX TOC, block extraction).
+// Same rules as the server-side parser epub_reader.py (spine order, nav/NCX TOC, block extraction).
 
 const INLINE_SKIP = new Set(['script', 'style', 'sup', 'rt', 'rp']);
 const HEADING = { h1: 'h1', h2: 'h2', h3: 'h3', h4: 'h3', h5: 'h4', h6: 'h4' };
